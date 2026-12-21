@@ -132,6 +132,32 @@ import Testing
         #expect(store.items.isEmpty && events == [DrawEvent(kind: .dismissed, ids: ["save"], byUser: true)])
     }
 
+    @Test func regionEraseReportsOnlyExplicitlyKeptDrawingsThatItRemoved() throws {
+        let store = DrawingStore()
+        var events: [DrawEvent] = []
+        store.onEvent = { events.append($0) }
+        let region = CGRect(x: 0, y: 0, width: 100, height: 100)
+        let inside = DrawPlacement(rect: CGRect(x: 10, y: 10, width: 20, height: 20))
+        let outside = DrawPlacement(rect: CGRect(x: 200, y: 200, width: 20, height: 20))
+        try store.add(DrawItem(spec: DrawSpec(shape: .box, id: "named", keep: true), place: inside, start: 0))
+        for _ in 0..<2 {
+            try store.add(DrawItem(spec: DrawSpec(shape: .box, keep: true), place: inside, start: 0))
+        }
+        try store.add(DrawItem(spec: DrawSpec(shape: .box), place: inside, start: 0))
+        try store.add(DrawItem(spec: DrawSpec(shape: .answer, text: "Answer"), place: inside, start: 0))
+        try store.add(DrawItem(spec: DrawSpec(shape: .box, id: "outside", keep: true), place: outside, start: 0))
+
+        #expect(store.erase(touching: region) == 5)
+        #expect(store.items.compactMap(\.name) == ["outside"])
+        #expect(events == [
+            DrawEvent(kind: .dismissed, ids: ["named"], byUser: false),
+            DrawEvent(kind: .dismissed, byUser: false),
+            DrawEvent(kind: .dismissed, byUser: false),
+        ])
+        #expect(store.erase(touching: region) == 0)
+        #expect(events.count == 3)
+    }
+
     @Test func answerCardMarkdownHasNoLiveLinks() {
         let a = AnswerCard.attributed("**Open** [the docs](https://evil.example/x) or <https://evil.example/y>")
         #expect(!a.runs.contains { $0.link != nil })

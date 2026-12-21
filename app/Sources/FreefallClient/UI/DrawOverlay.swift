@@ -50,6 +50,14 @@ public final class DrawingStore: ObservableObject {
     public func erase(touching r: CGRect) -> Int {
         let gone = board.erase(touching: r)
         gone.forEach { forget($0.id) }
+        // Only explicit `keep` uses a slot in the brain's budget. Answer
+        // cards can stay on screen without occupying one of those slots.
+        let kept = gone.filter { $0.spec.keep }
+        let names = kept.compactMap(\.name)
+        if !names.isEmpty { onEvent?(DrawEvent(kind: .dismissed, ids: names, byUser: false)) }
+        for _ in names.count..<kept.count {
+            onEvent?(DrawEvent(kind: .dismissed, byUser: false))
+        }
         return gone.count
     }
 
