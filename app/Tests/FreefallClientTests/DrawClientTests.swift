@@ -158,6 +158,22 @@ import Testing
         #expect(events.count == 3)
     }
 
+    @Test func regionEraseDoesNotReleaseAnotherRunsAnonymousKeep() async throws {
+        let (s, done, events) = session()
+        let store = try #require(s.overlay?.drawing.store)
+        await run(s, done, ["box 20 20 20 20 keep"])
+        s.halt(nack: nil)  // The Listening label at the end of the first run.
+        await run(s, done, ["box 200 20 20 20 keep", "erase 10 10 50 50"])
+        #expect(done.value.count == 3 && done.value.allSatisfy { $0.1.ok })
+        #expect(store.items.count == 1)
+        #expect(events.value.isEmpty)
+
+        await run(s, done, ["erase 190 10 50 50"])
+        #expect(done.value.count == 4 && done.value.allSatisfy { $0.1.ok })
+        #expect(store.items.isEmpty)
+        #expect(events.value == [DrawEvent(kind: .dismissed, byUser: false)])
+    }
+
     @Test func answerCardMarkdownHasNoLiveLinks() {
         let a = AnswerCard.attributed("**Open** [the docs](https://evil.example/x) or <https://evil.example/y>")
         #expect(!a.runs.contains { $0.link != nil })
