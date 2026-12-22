@@ -123,12 +123,16 @@ class EarlyTranscriber:
         step = self._window_bytes
         whole = len(data) - len(data) % step
         self._rest = data[whole:]
+        covered = self._snap_rest
         if whole:
             self._snap_rest = 0  # the window that overlapped the snapshot was processed
         for i in range(0, whole, step):
-            level = self._level(data[i : i + step])
+            # The first completed window can start with audio the early
+            # transcript already covers. Classify only the new samples.
+            window = data[max(i, covered) : i + step]
+            level = self._level(window)
             if level == "quiet" or (level == "sound" and not self._heard):
-                self._silent += step // 2
+                self._silent += len(window) // 2
                 continue
             if level == "voice":
                 self._heard = True
