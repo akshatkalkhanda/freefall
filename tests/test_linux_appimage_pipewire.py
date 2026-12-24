@@ -120,6 +120,17 @@ def test_default_brain_still_starts_when_no_custom_endpoint_was_selected(appdir,
     assert not (appdir / "client.started").exists()
 
 
+def test_stop_runs_the_client_stop_command_and_starts_no_brain(appdir):
+    # public #820, #2392: `Freefall.AppImage stop` is the stop that works on
+    # every desktop. It hands "stop" to the client and starts nothing else.
+    client = appdir / "usr/bin/freefall-linux"
+    client.write_text('#!/bin/sh\nprintf "%s\\n" "$@" >"$TEST_DIR/client.args"\n')
+    done = run(appdir, "stop", pipewire=True)
+    assert done.returncode == 0, done.stderr
+    assert (appdir / "client.args").read_text() == "stop\n"
+    assert not (appdir / "brain.started").exists()
+
+
 def test_the_build_marks_a_pipewire_client():
     script = (ROOT / "clients/linux/packaging/build-appimage.sh").read_text()
     assert 'usr/share/freefall/needs-libpipewire"' in script
