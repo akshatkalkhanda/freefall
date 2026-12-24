@@ -45,7 +45,15 @@ from ..commands import (
 from ..decide import base as dq
 from ..decide.base import Decider
 from ..open_links import SCHEME
-from ..providers.base import Message, Provider, ProviderError, blip_delay, next_step, unreadable_reply
+from ..providers.base import (
+    BLIP_WAIT_S,
+    Message,
+    Provider,
+    ProviderError,
+    blip_delay,
+    next_step,
+    unreadable_reply,
+)
 from ..redact import error_text
 from ..safety.gate import (
     AX_FOCUS_FAILED,
@@ -78,6 +86,8 @@ LET_GO_TIMEOUT_S = 3.0
 # How long after a takeover the run waits for the user to stop typing before
 # the next turn plans on a screen they are changing.
 TAKEOVER_IDLE_S = 1.5
+# The longest one question to the decision model may take.
+DECIDE_TIMEOUT_S = 8.0
 # What the model is told after the client rejected one of its own lines: the
 # line did not run, and it was not the user who stopped it.
 REJECTED_FEEDBACK = "Your last line was rejected and did not run; re-check the screen before acting."
@@ -689,7 +699,8 @@ class Brain:
         self._turn_mutated = False
         self._model_failed = False  # the last turn ended because the model call failed
         self._turn_commands = 0  # command lines of the current turn handed to the dispatcher
-        self._blip_sleep = asyncio.sleep  # the wait before planning a turn again after a model blip; tests replace it
+        self._blip_sleep = asyncio.sleep  # the wait before asking a model again after a blip; tests replace it
+        self._decide_blip: float | None = None  # the last _decide failed with a blip: seconds before asking again
         self.last_point = None  # PointResult of the last `point` line
         self._inspected = False  # guide: this turn asked to inspect, so another turn follows
         self._showed = False  # guide: this turn had a line that was not refused
@@ -804,15 +815,17 @@ class Brain:
         return Mapping.for_frame(frame).to_shot(gx, gy)
 
     async def _decide(self, questions, *, text: str, images=()) -> list | None:
+        self._decide_blip = None
         if self.decider is None:
             return None
         t0 = time.perf_counter()
         try:
             # asyncio.timeout, not wait_for: on Python 3.11 wait_for drops a
             # cancel that lands as the answer arrives (tests/test_no_wait_for.py).
-            async with asyncio.timeout(8.0):
+            async with asyncio.timeout(DECIDE_TIMEOUT_S):
                 answers = await self.decider.decide(questions, text=text, images=list(images))
         except Exception as exc:
+            self._decide_blip = BLIP_WAIT_S if isinstance(exc, TimeoutError) else blip_delay(exc)
             self.print(f"decide {','.join(q.name for q in questions)} failed: {type(exc).__name__}: {str(exc)[:120]}")
             self._log("decision_error", questions=[q.name for q in questions], error=str(exc)[:300])
             return None
@@ -2859,7 +2872,13 @@ class Brain:
         self.print(f"early step_done p={answers[0].probability:.2f} ({answers[0].latency_ms:.0f} ms)")
         return answers[0].probability
 
-    async def _verify_done(self, summary: str) -> float | None:
+    async def _verify_done(self, summary: str, retry_until: float | None = None) -> float | None:
+        """step_done about the model's claim, or None without a verdict.
+
+        A blip of the decision model (busy, a 5xx, a timeout, a dropped
+        connection) is asked once more when that fits before `retry_until`
+        (session clock): the question only reads, and without a verdict a
+        finished task ends as not verified."""
         # The caller settled: the done turn may have acted, judge the frame that shows it.
         if why := self._app_check():
             self.print(f"done refused: {why}")
@@ -2879,6 +2898,16 @@ class Brain:
             text=f"Task: {self.task}\nExpected effect: {summary}" + await self._app_state(frame),
             images=[frame],
         )
+        wait = self._decide_blip
+        if wait is not None and retry_until is not None:
+            if self.clock.now() + wait + DECIDE_TIMEOUT_S <= retry_until:
+                self.print(f"done not judged: the decision model did not answer; asking once more in {wait:g} s")
+                self._log("done_check_retry", wait_s=wait)
+                await self._blip_sleep(wait)
+                if self.killswitch.stopped:
+                    return None
+                # From the top: the app, the frame hold and the newest frame may have changed.
+                return await self._verify_done(summary)
         if not answers or answers[0].probability is None:
             return None
         p = answers[0].probability
@@ -3186,8 +3215,13 @@ class Brain:
                     result.status, result.summary = "unverified", summary
                     result.error = "model said done but its last action changed nothing on screen (no turns left)"
                     break
-                p = await self._verify_done(summary) if self.cfg.verify_done else None
+                # Dry-run ends as done without a verdict, so it has nothing to gain.
+                retry_until = None if self.cfg.dry_run else start + self.cfg.max_seconds
+                p = await self._verify_done(summary, retry_until) if self.cfg.verify_done else None
                 result.verified_p = p
+                if p is None and self.killswitch.stopped:  # a stop while waiting to ask again
+                    result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
+                    break
                 if self.cfg.verify_done and not self.cfg.dry_run and p is None:
                     # The action may have succeeded. A missing verdict is no reason to repeat it.
                     result.status, result.summary = "unverified", summary
