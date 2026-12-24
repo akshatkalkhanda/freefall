@@ -457,6 +457,23 @@ QUESTION_TASK = re.compile(
     re.IGNORECASE,
 )
 RETURN_KEYS = frozenset({"return", "enter"})
+# The app search (Spotlight, Start, the Linux launcher) and a browser's
+# address bar, as the planner prompt opens them: Return after typing there
+# opens an app or a page and sends nothing, but right after the shortcut no
+# element names what has focus.
+APP_SEARCH_COMBOS = {
+    "macos": [{"cmd", "space"}],
+    "windows": [{"cmd"}, {"cmd", "s"}, {"control", "escape"}],
+    "linux": [{"cmd"}, {"cmd", "space"}, {"option", "f2"}],
+}
+ADDRESS_BAR_COMBOS = {
+    "macos": [{"cmd", "l"}, {"cmd", "t"}],
+    "windows": [{"control", "l"}, {"control", "t"}, {"option", "d"}],
+    "linux": [{"control", "l"}, {"control", "t"}, {"option", "d"}],
+}
+# Keys that pick a result or edit what was typed: focus stays there.
+OPENER_KEYS = frozenset({"up", "down", "left", "right", "home", "end", "delete", "forwarddelete"})
+OPENER_COMBOS = [{m, k} for m in ("cmd", "control") for k in ("a", "v")]  # select all, paste
 
 
 def _takes_text(el: object) -> bool:
@@ -729,6 +746,7 @@ class Brain:
         self._sent: list[tuple[int, tuple[str, str, str]]] = []
         self._typed = ""  # text typed since the last Return or send
         self._typed_since_click = ""  # text typed, outside a known search field, since the last click
+        self._in_opener = False  # keys go to the app search or an address bar a shortcut opened
         self._focus_at: dict[int, list[dict]] = {}  # what had focus when each streamed line was planned
         self._spoke = False  # a say or answer line ran in this run
         self._answered = False  # an answer line ran since the last refused draw-only done
@@ -2372,6 +2390,27 @@ class Brain:
             return True
         return bool(SEND_TASK.search(getattr(self, "task", "") or ""))
 
+    def _opener_after(self, cmd: Command) -> bool:
+        """After this line ran, keys go to the app search or a browser's
+        address bar: its shortcut opened it, and nothing but typing, picking
+        a result or editing the text came since. The shortcut again closes
+        the app search. In a chat app cmd+l is no address bar."""
+        v, a = cmd.verb, cmd.args
+        if v == "type":
+            return self._in_opener and not has_line_break(a["text"]) and leaves_field_at(a["text"]) < 0
+        if v != "press":
+            return self._in_opener and v not in MUTATING
+        platform = resolve_platform(self.cfg.platform)
+        keys = chord_keys(a["keys"])
+        if self.gate.held:
+            return False  # another chord than the line says
+        if keys in APP_SEARCH_COMBOS[platform]:
+            return not self._in_opener
+        if keys in ADDRESS_BAR_COMBOS[platform]:
+            apps = (self.notes_app(), self.frontmost_app(), self._opened)
+            return not any(isinstance(app, str) and CHAT_APPS.search(app) for app in apps)
+        return self._in_opener and (keys <= OPENER_KEYS or keys in OPENER_COMBOS)
+
     def _return_send(self, cmd: Command, focused: list[dict]) -> tuple[str, list[dict]] | None:
         """For Return (or Enter, held or pressed, with or without modifiers,
         or a typed line break): the text typed before it and the field it
@@ -2408,9 +2447,10 @@ class Brain:
         control named Send, Submit, Post or Reply, and Return after typing in
         a field named for a message (Message, Reply, Compose, Comment, Post).
         In a chat context (a chat or mail app, or a task about sending): any
-        Return outside a search field, and a click on an element the brain
-        cannot name (no element table, as in Drive, or an unnamed icon) right
-        after typing, which may be the Send button. Return in Numbers, a
+        Return outside a search field, the app search and an address bar
+        (`_opener_after`), and a click on an element the brain cannot name
+        (no element table, as in Drive, or an unnamed icon) right after
+        typing, which may be the Send button. Return in Numbers, a
         terminal, an editor or a form sends nothing. `focused` is what had
         focus when the line was planned. Space or Return (pressed, held or
         typed) on a focused control named Send presses it, as a click does."""
@@ -2424,6 +2464,9 @@ class Brain:
             before, fields = ret
             if fields and all(is_search_field(f) for f in fields):
                 return False  # Return in a search field finds a chat, it sends nothing
+            chord = (chord_keys(a.get("keys", [])) | self.gate.held) & CHORD_MODIFIERS
+            if self._in_opener and v != "el_type" and not chord and not any(is_message_field(f) for f in fields):
+                return False  # a plain Return in the app search or an address bar opens an app or a page
             if self._chat_context():
                 return True
             return bool(before.strip()) and any(is_message_field(f) for f in fields)
@@ -2445,7 +2488,8 @@ class Brain:
                 focused = [a["element"]]
             parts = re.split(r"[\r\n]", text)
             self._typed = (self._typed + text)[-500:] if len(parts) == 1 else parts[-1]
-            if not (focused and all(is_search_field(f) for f in focused)):
+            in_opener = self._in_opener and v == "type"
+            if not in_opener and not (focused and all(is_search_field(f) for f in focused)):
                 self._typed_since_click = (self._typed_since_click + text)[-500:]
         elif (v == "press" and RETURN_KEYS & set(a.get("keys", []))) or (v == "hold" and a.get("key") in RETURN_KEYS):
             self._typed = ""
@@ -2453,6 +2497,7 @@ class Brain:
             self._typed_since_click = ""
         if sent:
             self._typed = self._typed_since_click = ""
+        self._in_opener = self._opener_after(cmd)
 
     def _send_key(self, cmd: Command, focused: list[dict]) -> tuple[str, str, str]:
         """What a send sends: how (Return, or the click line), the app and
@@ -2898,6 +2943,7 @@ class Brain:
         if rejected and REJECTED_FEEDBACK not in self.feedback:
             self.feedback.append(REJECTED_FEEDBACK)
         if took_over:
+            self._in_opener = False  # the user may have moved focus
             self.feedback.append("The user interrupted; re-check the screen before acting.")
         return None
 

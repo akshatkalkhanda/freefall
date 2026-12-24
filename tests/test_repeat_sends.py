@@ -57,7 +57,12 @@ def _brain(script, answers=(), confirmations=False, step_done=0.1, **cfg):
         ring=ring,
         executor=Executor(backend, clock, ks),
         gate=SafetyGate(
-            decider, live=True, confirm=confirm, confirmations=confirmations, mode="mutating", platform="macos"
+            decider,
+            live=True,
+            confirm=confirm,
+            confirmations=confirmations,
+            mode="mutating",
+            platform=cfg.get("platform", "macos"),
         ),
         clock=clock,
         killswitch=ks,
@@ -516,3 +521,108 @@ def test_a_payment_that_sends_again_keeps_the_payment_reason_first():
     assert len(asked) == 2 and asked[0][1].startswith("always asks: payment"), asked
     assert asked[1][1].startswith("always asks: payment") and "sends again" in asked[1][1], asked
     assert "not sent again" in (ks.reason or ""), ks.reason
+
+
+# The prompt tells the model to open apps with the app search (Start,
+# Spotlight) and pages with the address bar. Return there counted as a send in
+# a chat task: the first message asked as a second one, and a no stopped the
+# task with nothing sent.
+OPENERS = [
+    ("windows", "press win"),
+    ("windows", "press ctrl+l"),
+    ("linux", "press win"),
+    ("linux", "press alt+d"),
+    ("macos", "press cmd+space"),
+    ("macos", "press cmd+l"),
+    ("macos", "press cmd+t"),
+]
+MESSAGE = 'click 640 700\ntype "Running late"\npress return\n'
+LATE = "message Sam on WhatsApp that I am running late"
+
+
+def _opener_brain(monkeypatch, platform, script):
+    brain_host.as_brain_host(monkeypatch, platform)
+    return _brain(script, max_turns=len(script), platform=platform)
+
+
+@pytest.mark.parametrize("platform, opener", OPENERS)
+@pytest.mark.parametrize(
+    "rest",
+    [
+        ['type "whatsapp"\npress return\n'],
+        ['type "whatsapp\\n"\n'],
+        ['press ctrl+a\ntype "whatsapp"\npress return\n'],
+        ['type "whatsapp"\npress down\n', "press return\n"],  # picked a result, looked, then opened it
+    ],
+)
+def test_the_first_message_after_opening_the_app_is_not_a_second_send(monkeypatch, platform, opener, rest):
+    script = [f"{opener}\n{rest[0]}", *rest[1:], MESSAGE]
+    brain, backend, asked, ks = _opener_brain(monkeypatch, platform, script)
+    asyncio.run(brain.run(LATE))
+    assert asked == [] and not ks.stopped
+    assert "Running late" in [e.text for e in backend.posted if e.kind == "unicode"]
+
+
+@pytest.mark.parametrize("platform, opener", OPENERS)
+def test_the_second_message_after_opening_the_app_still_asks(monkeypatch, platform, opener):
+    script = [f'{opener}\ntype "whatsapp"\npress return\n', MESSAGE, 'type "Running late!"\npress return\n']
+    brain, _, asked, _ = _opener_brain(monkeypatch, platform, script)
+    asyncio.run(brain.run(LATE))
+    assert len(asked) == 1 and "already sent in turn 2" in asked[0][1]
+
+
+def test_a_click_on_a_chat_after_opening_the_app_is_not_a_send(monkeypatch):
+    """The app's name typed in Start is no message for the next click to send."""
+    script = ['press win\ntype "whatsapp"\npress return\n', "click 200 200\n", MESSAGE]
+    brain, _, asked, _ = _opener_brain(monkeypatch, "windows", script)
+    asyncio.run(brain.run(LATE))
+    assert asked == []
+
+
+@pytest.mark.parametrize(
+    "before",
+    [
+        "press win\nclick 640 700",  # left Start for the message field
+        "press win\npress escape",
+        "press win\npress win",  # closed it again
+        "press win\npress tab",
+        'press ctrl+l\ntype "x\\t"',
+    ],
+)
+def test_return_after_leaving_the_app_search_is_a_send(monkeypatch, before):
+    turn = f'{before}\ntype "Running late"\npress return\n'
+    brain, _, asked, _ = _opener_brain(monkeypatch, "windows", [turn, turn.replace("late", "later")])
+    asyncio.run(brain.run(LATE))
+    assert len(asked) == 1 and "sends again" in asked[0][1]
+
+
+@pytest.mark.parametrize(
+    "app, field, keys",
+    [
+        ("Slack", [], "press cmd+l"),  # no address bar in a chat app
+        ("Google Chrome", [{"role": "AXTextArea", "label": "Message Sam"}], "press cmd+l"),
+        ("Google Chrome", [], "press cmd+l\npress cmd+n"),
+    ],
+)
+def test_return_that_may_be_in_a_chat_is_still_a_send(app, field, keys):
+    brain, _, asked, _ = _brain([f'{keys}\ntype "{t}"\npress return\n' for t in ("hi", "hey")], max_turns=2)
+    brain.frontmost_app = lambda: app
+    brain._focused = lambda: field
+    asyncio.run(brain.run("message Sam"))
+    assert len(asked) == 1 and "sends again" in asked[0][1]
+
+
+def test_a_takeover_forgets_the_app_search():
+    """The user may have clicked into a chat before the next turn."""
+    brain, _, asked, _ = _brain(["press cmd+space\n", 'type "hi"\npress return\n', 'type "hey"\npress return\n'])
+    run_turn = brain._turn
+
+    async def turn(n):
+        out = await run_turn(n)
+        if n == 1:
+            brain.interrupt("user input")
+        return out
+
+    brain._turn = turn
+    asyncio.run(brain.run("message Sam"))
+    assert len(asked) == 1 and "already sent in turn 2" in asked[0][1]
