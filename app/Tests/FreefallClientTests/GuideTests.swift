@@ -269,6 +269,46 @@ final class FakeSink: PCMSink {
         #expect(body?["speed"] as? Double == 1.0)
     }
 
+    /// Stop lands while the first chunk is still being handed to the player,
+    /// and a new line starts at once: the old chunk finishes before the flush,
+    /// the new line plays after it, and nothing else of the old line plays.
+    @Test func stopDuringPlaybackNeverMixesInTheOldLine() async {
+        final class SlowSink: PCMSink {
+            let entered = DispatchSemaphore(value: 0)
+            private let lock = NSLock()
+            private var log: [String] = []
+            var events: [String] { lock.lock(); defer { lock.unlock() }; return log }
+            private func add(_ e: String) { lock.lock(); log.append(e); lock.unlock() }
+            func play(_ pcm: Data) {
+                if pcm.first == 1 {
+                    entered.signal()
+                    Thread.sleep(forTimeInterval: 0.2)
+                }
+                add("play \(pcm.first ?? 0)")
+            }
+            func flush() { add("flush") }
+        }
+        let sink = SlowSink()
+        let tts = OpenAISpeech(key: "k", sink: sink, fetch: { req in
+            let body = String(decoding: req.httpBody ?? Data(), as: UTF8.self)
+            // Two chunks of the old line in one piece, one of the new.
+            let pcm = body.contains("old") ? Data(repeating: 1, count: 9_600) : Data(repeating: 2, count: 4_800)
+            return AsyncThrowingStream { $0.yield(pcm); $0.finish() }
+        })
+        tts.speak("old")
+        await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+            DispatchQueue.global().async {
+                sink.entered.wait()
+                tts.stop()
+                tts.speak("new")
+                done.resume()
+            }
+        }
+        await waitUntil { sink.events.contains("play 2") }
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        #expect(sink.events == ["play 1", "flush", "play 2"])
+    }
+
     @Test func stopCancelsCloudPlayback() async {
         let sink = FakeSink()
         let reqs = Box<[URLRequest]>([])
