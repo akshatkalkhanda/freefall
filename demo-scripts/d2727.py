@@ -11,7 +11,7 @@ for name, body in {
     "sw_vers": "echo 14.0",
     "hdiutil": 'if [ "$1" = attach ]; then mkdir -p "$7/Freefall.app/new-version"; fi',
     "ditto": 'cp -R "$1" "$2"',
-    "mv": 'case "$1" in *.installing|*/staged.app) exit 1;; esac; exec /bin/mv "$@"',
+    "mv": 'case "$1" in *.installing.*/Freefall.app) exit 1;; esac; exec /bin/mv "$@"',
 }.items():
     (bin_ / name).write_text(f"#!/bin/sh\n{body}\n"); (bin_ / name).chmod(0o755)
 print("installed before the update:", [p.name for p in (apps / "Freefall.app").iterdir()])
